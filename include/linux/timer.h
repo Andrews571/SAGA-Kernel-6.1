@@ -198,6 +198,15 @@ static inline int timer_delete_sync(struct timer_list *timer)
 	return del_timer_sync(timer);
 }
 
+/*
+ * Compat: stable 6.1.19x usa timer_shutdown_sync(). O ACK nao tem a API; fallback para
+ * del_timer_sync() (sem a garantia de nao re-armar apos o shutdown).
+ */
+static inline int timer_shutdown_sync(struct timer_list *timer)
+{
+	return del_timer_sync(timer);
+}
+
 extern void init_timers(void);
 struct hrtimer;
 extern enum hrtimer_restart it_real_fn(struct hrtimer *);

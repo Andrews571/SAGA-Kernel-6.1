@@ -984,7 +984,7 @@ static int ublk_ch_mmap(struct file *filp, struct vm_area_struct *vma)
 	 * The per-queue command buffer is kernel-written ABI; prevent
 	 * the daemon from upgrading to writable via mprotect().
 	 */
-	vma->vm_flags &= ~VM_MAYWRITE;
+	vm_flags_clear(vma, VM_MAYWRITE);
 
 	end = UBLKSRV_CMD_BUF_OFFSET + ub->dev_info.nr_hw_queues * max_sz;
 	if (phys_off < UBLKSRV_CMD_BUF_OFFSET || phys_off >= end)
