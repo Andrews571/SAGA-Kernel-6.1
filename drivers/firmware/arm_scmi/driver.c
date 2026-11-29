@@ -28,7 +28,6 @@
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/processor.h>
-#include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 
@@ -38,8 +37,19 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/scmi.h>
 
-static DEFINE_IDR(scmi_protocols);
-static DEFINE_SPINLOCK(protocol_lock);
+enum scmi_error_codes {
+	SCMI_SUCCESS = 0,	/* Success */
+	SCMI_ERR_SUPPORT = -1,	/* Not supported */
+	SCMI_ERR_PARAMS = -2,	/* Invalid Parameters */
+	SCMI_ERR_ACCESS = -3,	/* Invalid access/permission denied */
+	SCMI_ERR_ENTRY = -4,	/* Not found */
+	SCMI_ERR_RANGE = -5,	/* Value out of range */
+	SCMI_ERR_BUSY = -6,	/* Device busy */
+	SCMI_ERR_COMMS = -7,	/* Communication Error */
+	SCMI_ERR_GENERIC = -8,	/* Generic Error */
+	SCMI_ERR_HARDWARE = -9,	/* Hardware Error */
+	SCMI_ERR_PROTOCOL = -10,/* Protocol Error */
+};
 
 /* List of all SCMI devices active in system */
 static LIST_HEAD(scmi_list);
@@ -137,9 +147,6 @@ struct scmi_protocol_instance {
  * @notify_priv: Pointer to private data structure specific to notifications.
  * @node: List head
  * @users: Number of users of this instance
- * @bus_nb: A notifier to listen for device bind/unbind on the scmi bus
- * @dev_req_nb: A notifier to listen for device request/unrequest on the scmi
- *		bus
  */
 struct scmi_info {
 	struct device *dev;
@@ -159,77 +166,33 @@ struct scmi_info {
 	void *notify_priv;
 	struct list_head node;
 	int users;
-	struct notifier_block bus_nb;
-	struct notifier_block dev_req_nb;
 };
 
 #define handle_to_scmi_info(h)	container_of(h, struct scmi_info, handle)
-#define bus_nb_to_scmi_info(nb)	container_of(nb, struct scmi_info, bus_nb)
-#define req_nb_to_scmi_info(nb)	container_of(nb, struct scmi_info, dev_req_nb)
 
-static const struct scmi_protocol *scmi_protocol_get(int protocol_id)
+static const int scmi_linux_errmap[] = {
+	/* better than switch case as long as return value is continuous */
+	0,			/* SCMI_SUCCESS */
+	-EOPNOTSUPP,		/* SCMI_ERR_SUPPORT */
+	-EINVAL,		/* SCMI_ERR_PARAM */
+	-EACCES,		/* SCMI_ERR_ACCESS */
+	-ENOENT,		/* SCMI_ERR_ENTRY */
+	-ERANGE,		/* SCMI_ERR_RANGE */
+	-EBUSY,			/* SCMI_ERR_BUSY */
+	-ECOMM,			/* SCMI_ERR_COMMS */
+	-EIO,			/* SCMI_ERR_GENERIC */
+	-EREMOTEIO,		/* SCMI_ERR_HARDWARE */
+	-EPROTO,		/* SCMI_ERR_PROTOCOL */
+};
+
+static inline int scmi_to_linux_errno(int errno)
 {
-	const struct scmi_protocol *proto;
+	int err_idx = -errno;
 
-	proto = idr_find(&scmi_protocols, protocol_id);
-	if (!proto || !try_module_get(proto->owner)) {
-		pr_warn("SCMI Protocol 0x%x not found!\n", protocol_id);
-		return NULL;
-	}
-
-	pr_debug("Found SCMI Protocol 0x%x\n", protocol_id);
-
-	return proto;
+	if (err_idx >= SCMI_SUCCESS && err_idx < ARRAY_SIZE(scmi_linux_errmap))
+		return scmi_linux_errmap[err_idx];
+	return -EIO;
 }
-
-static void scmi_protocol_put(int protocol_id)
-{
-	const struct scmi_protocol *proto;
-
-	proto = idr_find(&scmi_protocols, protocol_id);
-	if (proto)
-		module_put(proto->owner);
-}
-
-int scmi_protocol_register(const struct scmi_protocol *proto)
-{
-	int ret;
-
-	if (!proto) {
-		pr_err("invalid protocol\n");
-		return -EINVAL;
-	}
-
-	if (!proto->instance_init) {
-		pr_err("missing init for protocol 0x%x\n", proto->id);
-		return -EINVAL;
-	}
-
-	spin_lock(&protocol_lock);
-	ret = idr_alloc(&scmi_protocols, (void *)proto,
-			proto->id, proto->id + 1, GFP_ATOMIC);
-	spin_unlock(&protocol_lock);
-	if (ret != proto->id) {
-		pr_err("unable to allocate SCMI idr slot for 0x%x - err %d\n",
-		       proto->id, ret);
-		return ret;
-	}
-
-	pr_debug("Registered SCMI Protocol 0x%x\n", proto->id);
-
-	return 0;
-}
-EXPORT_SYMBOL_GPL(scmi_protocol_register);
-
-void scmi_protocol_unregister(const struct scmi_protocol *proto)
-{
-	spin_lock(&protocol_lock);
-	idr_remove(&scmi_protocols, proto->id);
-	spin_unlock(&protocol_lock);
-
-	pr_debug("Unregistered SCMI Protocol 0x%x\n", proto->id);
-}
-EXPORT_SYMBOL_GPL(scmi_protocol_unregister);
 
 void scmi_notification_instance_data_set(const struct scmi_handle *handle,
 					 void *priv)
@@ -990,6 +953,8 @@ static void reset_rx_to_maxsz(const struct scmi_protocol_handle *ph,
 
 	xfer->rx.len = info->desc->max_msg_size;
 }
+
+#define SCMI_MAX_RESPONSE_TIMEOUT	(2 * MSEC_PER_SEC)
 
 /**
  * do_xfer_with_response() - Do one transfer and wait until the delayed
@@ -1907,6 +1872,13 @@ static bool scmi_is_transport_atomic(const struct scmi_handle *handle,
 	return ret;
 }
 
+static inline
+struct scmi_handle *scmi_handle_get_from_info_unlocked(struct scmi_info *info)
+{
+	info->users++;
+	return &info->handle;
+}
+
 /**
  * scmi_handle_get() - Get the SCMI handle for a device
  *
@@ -1918,7 +1890,7 @@ static bool scmi_is_transport_atomic(const struct scmi_handle *handle,
  *
  * Return: pointer to handle if successful, NULL on error
  */
-static struct scmi_handle *scmi_handle_get(struct device *dev)
+struct scmi_handle *scmi_handle_get(struct device *dev)
 {
 	struct list_head *p;
 	struct scmi_info *info;
@@ -1928,8 +1900,7 @@ static struct scmi_handle *scmi_handle_get(struct device *dev)
 	list_for_each(p, &scmi_list) {
 		info = list_entry(p, struct scmi_info, node);
 		if (dev->parent == info->dev) {
-			info->users++;
-			handle = &info->handle;
+			handle = scmi_handle_get_from_info_unlocked(info);
 			break;
 		}
 	}
@@ -1950,7 +1921,7 @@ static struct scmi_handle *scmi_handle_get(struct device *dev)
  * Return: 0 is successfully released
  *	if null was passed, it returns -EINVAL;
  */
-static int scmi_handle_put(const struct scmi_handle *handle)
+int scmi_handle_put(const struct scmi_handle *handle)
 {
 	struct scmi_info *info;
 
@@ -1964,33 +1935,6 @@ static int scmi_handle_put(const struct scmi_handle *handle)
 	mutex_unlock(&scmi_list_mutex);
 
 	return 0;
-}
-
-static bool scmi_device_link_add(struct device *consumer,
-				 struct device *supplier)
-{
-	struct device_link *link;
-
-	link = device_link_add(consumer, supplier, DL_FLAG_AUTOREMOVE_CONSUMER);
-
-	return !WARN_ON(!link);
-}
-
-static void scmi_clear_handle(struct scmi_device *scmi_dev)
-{
-	if (!scmi_dev->handle)
-		return;
-
-	scmi_handle_put(scmi_dev->handle);
-	scmi_dev->handle = NULL;
-}
-
-static void scmi_set_handle(struct scmi_device *scmi_dev)
-{
-	scmi_dev->handle = scmi_handle_get(&scmi_dev->dev);
-	if (scmi_dev->handle &&
-	    !scmi_device_link_add(&scmi_dev->dev, scmi_dev->handle->dev))
-		scmi_clear_handle(scmi_dev);
 }
 
 static int __scmi_xfer_info_init(struct scmi_info *sinfo,
@@ -2102,7 +2046,7 @@ static int scmi_chan_setup(struct scmi_info *info, struct device *dev,
 	if (cinfo)
 		return 0;
 
-	if (!info->desc->ops->chan_available(dev->of_node, idx)) {
+	if (!info->desc->ops->chan_available(dev, idx)) {
 		cinfo = idr_find(idr, SCMI_PROTOCOL_BASE);
 		if (unlikely(!cinfo)) /* Possible only if platform has no Rx */
 			return -EINVAL;
@@ -2469,71 +2413,6 @@ static int scmi_cleanup_txrx_channels(struct scmi_info *info)
 	return ret;
 }
 
-static int scmi_bus_notifier(struct notifier_block *nb,
-			     unsigned long action, void *data)
-{
-	struct scmi_info *info = bus_nb_to_scmi_info(nb);
-	struct scmi_device *sdev = to_scmi_dev(data);
-	const char *status;
-
-	/* Skip transport devices and devices of different SCMI instances */
-	if (!strncmp(sdev->name, "__scmi_transport_device", 23) ||
-	    sdev->dev.parent != info->dev)
-		return NOTIFY_DONE;
-
-	switch (action) {
-	case BUS_NOTIFY_BIND_DRIVER:
-		/* setup handle now as the transport is ready */
-		scmi_set_handle(sdev);
-		status = "about to be BOUND.";
-		break;
-	case BUS_NOTIFY_DRIVER_NOT_BOUND:
-		scmi_clear_handle(sdev);
-		status = "NOT BOUND.";
-		break;
-	case BUS_NOTIFY_UNBOUND_DRIVER:
-		scmi_clear_handle(sdev);
-		status = "UNBOUND.";
-		break;
-	default:
-		return NOTIFY_DONE;
-	}
-
-	dev_dbg(info->dev, "Device %s (%s) is now %s\n", dev_name(&sdev->dev),
-		sdev->name, status);
-
-	return NOTIFY_OK;
-}
-
-static int scmi_device_request_notifier(struct notifier_block *nb,
-					unsigned long action, void *data)
-{
-	struct device_node *np;
-	struct scmi_device_id *id_table = data;
-	struct scmi_info *info = req_nb_to_scmi_info(nb);
-
-	rcu_read_lock();
-	np = idr_find(&info->active_protocols, id_table->protocol_id);
-	rcu_read_unlock();
-	if (!np)
-		return NOTIFY_DONE;
-
-	dev_dbg(info->dev, "%sRequested device (%s) for protocol 0x%x\n",
-		action == SCMI_BUS_NOTIFY_DEVICE_REQUEST ? "" : "UN-",
-		id_table->name, id_table->protocol_id);
-
-	switch (action) {
-	case SCMI_BUS_NOTIFY_DEVICE_REQUEST:
-		break;
-	case SCMI_BUS_NOTIFY_DEVICE_UNREQUEST:
-		break;
-	default:
-		return NOTIFY_DONE;
-	}
-
-	return NOTIFY_OK;
-}
-
 static int scmi_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -2553,8 +2432,6 @@ static int scmi_probe(struct platform_device *pdev)
 
 	info->dev = dev;
 	info->desc = desc;
-	info->bus_nb.notifier_call = scmi_bus_notifier;
-	info->dev_req_nb.notifier_call = scmi_device_request_notifier;
 	INIT_LIST_HEAD(&info->node);
 	idr_init(&info->protocols);
 	mutex_init(&info->protocols_mtx);
@@ -2589,18 +2466,9 @@ static int scmi_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = bus_register_notifier(&scmi_bus_type, &info->bus_nb);
-	if (ret)
-		goto clear_txrx_setup;
-
-	ret = blocking_notifier_chain_register(&scmi_requested_devices_nh,
-					       &info->dev_req_nb);
-	if (ret)
-		goto clear_bus_notifier;
-
 	ret = scmi_xfer_info_init(info);
 	if (ret)
-		goto clear_dev_req_notifier;
+		goto clear_txrx_setup;
 
 	if (scmi_notification_init(handle))
 		dev_err(dev, "SCMI Notifications NOT available.\n");
@@ -2659,11 +2527,6 @@ static int scmi_probe(struct platform_device *pdev)
 
 notification_exit:
 	scmi_notification_exit(&info->handle);
-clear_dev_req_notifier:
-	blocking_notifier_chain_unregister(&scmi_requested_devices_nh,
-					   &info->dev_req_nb);
-clear_bus_notifier:
-	bus_unregister_notifier(&scmi_bus_type, &info->bus_nb);
 clear_txrx_setup:
 	scmi_cleanup_txrx_channels(info);
 	return ret;
@@ -2687,9 +2550,6 @@ static int scmi_remove(struct platform_device *pdev)
 	list_del(&info->node);
 	mutex_unlock(&scmi_list_mutex);
 
-	blocking_notifier_chain_unregister(&scmi_requested_devices_nh,
-					   &info->dev_req_nb);
-
 	scmi_notification_exit(&info->handle);
 
 	mutex_lock(&info->protocols_mtx);
@@ -2699,8 +2559,6 @@ static int scmi_remove(struct platform_device *pdev)
 	idr_for_each_entry(&info->active_protocols, child, id)
 		of_node_put(child);
 	idr_destroy(&info->active_protocols);
-
-	bus_unregister_notifier(&scmi_bus_type, &info->bus_nb);
 
 	/* Safe to free channels since no more users */
 	ret = scmi_cleanup_txrx_channels(info);
